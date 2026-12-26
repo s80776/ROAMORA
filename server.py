@@ -16,6 +16,8 @@ import json
 import os
 import re
 import smtplib
+import urllib.request
+import urllib.error
 import sqlite3
 import secrets
 import ssl
@@ -87,17 +89,13 @@ def validate(data):
 
 
 def config():
-    host = os.getenv('ROAMORA_SMTP_HOST', '').strip()
+    """Read Brevo API credentials from the hosting environment."""
+    api_key = os.getenv('BREVO_API_KEY', '').strip()
     admin = os.getenv('ROAMORA_ADMIN_EMAIL', '').strip()
-    user = os.getenv('ROAMORA_SMTP_USER', '').strip()
-    password = os.getenv('ROAMORA_SMTP_PASSWORD', '')
-    sender = os.getenv('ROAMORA_FROM_EMAIL', '').strip() or user
-    mode = os.getenv('ROAMORA_SMTP_MODE', 'starttls').strip().lower()
-    port = int(os.getenv('ROAMORA_SMTP_PORT', '465' if mode == 'ssl' else '587'))
-    if not (host and EMAIL.fullmatch(admin) and EMAIL.fullmatch(sender) and user and password
-            and mode in {'ssl', 'starttls'} and 1 <= port <= 65535):
+    sender = os.getenv('ROAMORA_FROM_EMAIL', '').strip()
+    if not (api_key and EMAIL.fullmatch(admin) and EMAIL.fullmatch(sender)):
         raise ValueError('Email service is not configured yet.')
-    return host, port, mode, admin, sender, user, password
+    return api_key, admin, sender
 
 
 @contextmanager
@@ -193,29 +191,39 @@ def status_message(reference, recipient, admin, sender, status):
         'Best regards,\nThe Roamora Team')
 
 
-def send_email(values):
-    """Deliver admin message first. Report partial success without duplicate sending."""
-    host, port, mode, admin, sender, user, password = config()
-    first, second = messages(values, admin, sender)
-    admin_sent = sender_sent = False
-    context = ssl.create_default_context()
+def send_brevo_message(message):
+    """Send one EmailMessage through Brevo's transactional email API."""
+    api_key, _admin, _sender = config()
+    payload = {
+        'sender': {'name': 'Roamora', 'email': message['From'].addresses[0].addr_spec},
+        'to': [{'email': address.addr_spec} for address in message['To'].addresses],
+        'subject': str(message['Subject']),
+        'textContent': message.get_content()
+    }
+    if message['Reply-To']:
+        payload['replyTo'] = {'email': message['Reply-To']}
+    request = urllib.request.Request(
+        'https://api.brevo.com/v3/smtp/email',
+        data=json.dumps(payload).encode('utf-8'),
+        headers={'accept': 'application/json', 'api-key': api_key,
+                 'content-type': 'application/json'},
+        method='POST'
+    )
     try:
-        connection = (smtplib.SMTP_SSL(host, port, timeout=15, context=context)
-                      if mode == 'ssl' else smtplib.SMTP(host, port, timeout=15))
-        with connection as smtp:
-            if mode == 'starttls':
-                smtp.ehlo()
-                smtp.starttls(context=context)
-                smtp.ehlo()
-            smtp.login(user, password)
-            refused = smtp.send_message(first)
-            admin_sent = not bool(refused)
-            if admin_sent:
-                refused = smtp.send_message(second)
-                sender_sent = not bool(refused)
-    except (OSError, smtplib.SMTPException):
-        # Credentials, recipient addresses and SMTP diagnostic text never reach the browser.
-        print('SMTP delivery error; check email configuration and provider logs.')
+        with urllib.request.urlopen(request, timeout=20) as response:
+            return 200 <= response.status < 300
+    except (OSError, urllib.error.HTTPError, urllib.error.URLError):
+        # Do not expose API keys or provider diagnostics to website visitors.
+        print('Brevo email delivery error; check sender verification and Brevo logs.')
+        return False
+
+
+def send_email(values):
+    """Deliver admin message first, then the visitor confirmation."""
+    _api_key, admin, sender = config()
+    first, second = messages(values, admin, sender)
+    admin_sent = send_brevo_message(first)
+    sender_sent = send_brevo_message(second) if admin_sent else False
     return admin_sent, sender_sent
 
 
@@ -230,19 +238,10 @@ def notify_status(reference, status):
     recipient, previous = record
     if previous == status:
         raise ValueError('This status has already been sent.')
-    host, port, mode, admin, sender, user, password = config()
+    _api_key, admin, sender = config()
     message = status_message(reference, recipient, admin, sender, status)
-    context = ssl.create_default_context()
-    connection = (smtplib.SMTP_SSL(host, port, timeout=15, context=context)
-                  if mode == 'ssl' else smtplib.SMTP(host, port, timeout=15))
-    with connection as smtp:
-        if mode == 'starttls':
-            smtp.ehlo()
-            smtp.starttls(context=context)
-            smtp.ehlo()
-        smtp.login(user, password)
-        if smtp.send_message(message):
-            raise ValueError('The email provider refused the notification.')
+    if not send_brevo_message(message):
+        raise ValueError('The email provider refused the notification.')
     set_enquiry_status(reference, status)
 
 
@@ -381,7 +380,7 @@ if __name__ == '__main__':
             print('Could not send status notification. Check the reference, current status and email settings.')
             raise SystemExit(1)
         raise SystemExit(0)
-    host = os.environ.get('ROAMORA_HOST', '127.0.0.1')
-    port = int(os.environ.get('ROAMORA_PORT', '8000'))
+    host = os.environ.get('ROAMORA_HOST', '0.0.0.0')
+    port = int(os.environ.get('PORT', os.environ.get('ROAMORA_PORT', '8000')))
     print(f'Roamora: http://{host}:{port}')
     ThreadingHTTPServer((host, port), Handler).serve_forever()
